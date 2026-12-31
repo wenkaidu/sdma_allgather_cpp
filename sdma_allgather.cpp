@@ -10,12 +10,13 @@
 // package routing, every rank sends its shard straight to every rank, itself included, all on SDMA.
 //
 // Per rank r (W ranks, shard S bytes, out = W x S bytes, rank-major):
-// - Q SDMA queues (--queues, default W), queue q on engine (E - 1 - q) mod E (engine 0 also holds ROCr's blit queues),
-//   made with hsaKmtCreateQueueExt(HSA_QUEUE_SDMA_BY_ENG_ID) through this process's own static libhsakmt; destination d
-//   goes on queue d mod Q;
+// - Q SDMA queues (--queues, default W), queue q asking for engine (E - 1 - q) mod E, made with
+//   hsaKmtCreateQueueExt(HSA_QUEUE_SDMA_BY_ENG_ID) through this process's own static libhsakmt; destination d goes on
+//   queue d mod Q. The firmware may ignore the engine (see --engines, which places the queues for real);
 // - one kernel per call: lane q, for each of its destinations d, posts ceil(S / chunk) COPY_LINEAR packets in[r] ->
 //   out[d] + r * S and an ATOMIC ADD64 +1 on slot[d][r] (u64 in rank d's memory), then rings queue q's doorbell once
-//   (--packets fused: the last copy carries the +1 itself, COPY_LINEAR_WAIT_SIGNAL without its WAIT part);
+//   (--packets fused: the last copy carries the +1 itself, COPY_LINEAR_WAIT_SIGNAL without its WAIT part;
+//   --packets grouped: the copies to all of the queue's destinations come first, then all the ATOMICs);
 //   then lane s waits until slot[r][s] >= epoch
 //   (the call number): every shard of this call has landed in out[r]. A queue executes its packets in order, so slot
 //   [r][s] reaching the epoch means source s's copy of this call is done, also when s already runs its next call.
@@ -96,6 +97,13 @@ constexpr uint32_t kFusedDw0 = kOpCopy | (kSubOpCopyLinear << 8) | (1u << 31);
 constexpr uint32_t kSignalSub64 = 0x70 | (kScopeSys << 18);
 constexpr uint64_t kFusedBytes = 48;
 
+// --packets: how a queue's packets for destinations d0, d1, ... are laid out
+enum PacketMode : uint32_t {
+  kSplit,    // copy d0, atomic d0, copy d1, atomic d1, ...
+  kFused,    // copy+signal d0, copy+signal d1, ...
+  kGrouped,  // copy d0, copy d1, ..., atomic d0, atomic d1, ...
+};
+
 // One queue as the posting lane sees it; lives in the source GPU's memory, persists across calls.
 struct QueueHandle {
   uint8_t* ring;         // ring buffer
@@ -118,7 +126,7 @@ struct AgArgs {
   uint64_t kick_ticks;           // > 0: each posting lane re-rings its doorbell this often until its queue drained
   uint64_t* trace;               // optional: per call (epoch % kTraceCalls) [start, drained[q]..., arrived[s]...]
   uint32_t rank, world, nqueues;
-  uint32_t fused;                // 1: the last copy of each shard signals; 0: separate ATOMIC packet
+  PacketMode packets;
   uint32_t verify, call;         // verify: sample every shard against call `call`'s pattern as soon as it is signalled
   unsigned long long* bad;       // mismatch count (verify)
 };
@@ -176,7 +184,7 @@ __global__ void allgather_kernel(AgArgs a) {
     QueueHandle* q = a.queues + lane;
     const uint64_t nchunks = (a.shard + a.chunk - 1) / a.chunk;
     const uint32_t ndest = (a.world - lane + a.nqueues - 1) / a.nqueues;
-    const uint64_t bytes = ndest * (a.fused ? (nchunks - 1) * kUnit + kFusedBytes : (nchunks + 1) * kUnit);
+    const uint64_t bytes = ndest * (a.packets == kFused ? (nchunks - 1) * kUnit + kFusedBytes : (nchunks + 1) * kUnit);
     // fused packets don't divide the ring: a call that would cross its end starts at the next lap, after NOPs (zeros)
     const uint64_t room = kRingBytes - (q->next & (kRingBytes - 1));
     const uint64_t pad = bytes > room ? room : 0;
@@ -204,7 +212,7 @@ __global__ void allgather_kernel(AgArgs a) {
       for (uint64_t i = 0; i < nchunks; ++i) {
         const uint64_t off = i * a.chunk;
         const uint64_t n = a.shard - off < a.chunk ? a.shard - off : a.chunk;
-        if (a.fused && i + 1 == nchunks) {
+        if (a.packets == kFused && i + 1 == nchunks) {
           put_copy_signal(q->ring, at, a.in + off, dst + off, n, sig);
           at += kFusedBytes;
         } else {
@@ -212,10 +220,14 @@ __global__ void allgather_kernel(AgArgs a) {
           at += kUnit;
         }
       }
-      if (!a.fused) {
+      if (a.packets == kSplit) {
         put_atomic_inc(q->ring, at, sig);
         at += kUnit;
       }
+    }
+    if (a.packets == kGrouped) {
+      for (uint32_t d = lane; d < a.world; d += a.nqueues, at += kUnit)
+        put_atomic_inc(q->ring, at, a.slots[d] + uint64_t(a.rank) * sizeof(uint64_t));
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");  // packet dwords land before the engine sees the pointer
     __hip_atomic_store(q->wptr, end, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -381,6 +393,7 @@ struct Rank {
   unsigned long long* bad = nullptr;
   QueueHandle* queues = nullptr;
   std::vector<SdmaQueue*> q;
+  std::string engine_ids;  // engine of each queue
   hipEvent_t ev0 = nullptr, ev1 = nullptr;
   uint64_t* trace = nullptr;
 };
@@ -427,7 +440,9 @@ int main(int argc, char** argv) {
   std::string sizes_s = "256K,1M,2M,4M,8M,16M,32M", gpus_s;
   uint64_t chunk_arg = 0;
   int iters = 20, reps = 7, checks = 10, timeout_ms = 5000, nqueues_arg = 0, kick_us = 0;
-  bool tracing = false, fused = false;
+  bool tracing = false;
+  int engines_arg = 0;
+  PacketMode packets = kSplit;
   bool rccl = true;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -451,17 +466,20 @@ int main(int argc, char** argv) {
     else if (a == "--no-rccl") rccl = false;
     else if (a == "--packets") {
       const std::string v = next();
-      if (v != "split" && v != "fused") {
-        fprintf(stderr, "--packets must be split or fused\n");
+      if (v == "split") packets = kSplit;
+      else if (v == "fused") packets = kFused;
+      else if (v == "grouped") packets = kGrouped;
+      else {
+        fprintf(stderr, "--packets must be split, fused or grouped\n");
         return 2;
       }
-      fused = v == "fused";
     }
+    else if (a == "--engines") engines_arg = std::atoi(next().c_str());
     else {
       fprintf(stderr,
               "usage: %s [--sizes 256K,1M,...] (bytes per rank) [--chunk BYTES] [--gpus 0-7] [--iters 20] [--reps 7]"
               " [--check 10] [--queues N] [--kick-us N] [--trace] [--timeout-ms 5000] [--no-rccl]"
-              " [--packets split|fused]\n",
+              " [--packets split|fused|grouped] [--engines N]\n",
               argv[0]);
       return 2;
     }
@@ -497,6 +515,13 @@ int main(int argc, char** argv) {
     fprintf(stderr, "need 2 to %d GPUs\n", kMaxRanks);
     return 2;
   }
+  std::vector<int> share(W, 0);  // how many earlier ranks use the same GPU
+  for (int r = 0; r < W; ++r) share[r] = static_cast<int>(std::count(ids.begin(), ids.begin() + r, ids[r]));
+  const int per_gpu = 1 + *std::max_element(share.begin(), share.end());
+  if (per_gpu > 1 && rccl) {
+    fprintf(stderr, "several ranks on one GPU need --no-rccl\n");
+    return 2;
+  }
   const int NQ = nqueues_arg ? nqueues_arg : W;
   if (NQ < 1 || NQ > W) {
     fprintf(stderr, "--queues must be in [1, %d]\n", W);
@@ -507,7 +532,7 @@ int main(int argc, char** argv) {
   for (uint64_t s : sizes) {
     const uint64_t chunk = chunk_arg ? std::min(chunk_arg, s) : std::min(s, kMaxChunk);
     const uint64_t nchunks = (s + chunk - 1) / chunk;
-    const uint64_t per_dest = fused ? 2 * ((nchunks - 1) * kUnit + kFusedBytes) : (nchunks + 1) * kUnit;
+    const uint64_t per_dest = packets == kFused ? 2 * ((nchunks - 1) * kUnit + kFusedBytes) : (nchunks + 1) * kUnit;
     if ((W + NQ - 1) / NQ * per_dest > kRingBytes) {
       fprintf(stderr, "shard %" PRIu64 " in chunks of %" PRIu64 " does not fit one ring per call\n", s, chunk);
       return 2;
@@ -519,10 +544,15 @@ int main(int argc, char** argv) {
   for (int r = 0; r < W; ++r) {
     R[r].dev.hip = ids[r];
     resolve_device(R[r].dev);
+    if (engines_arg < 0 || engines_arg * per_gpu > R[r].dev.engines) {
+      fprintf(stderr, "--engines %d x %d ranks per GPU: device %d has %d SDMA engines\n", engines_arg, per_gpu, ids[r],
+              R[r].dev.engines);
+      return 2;
+    }
   }
   for (int r = 0; r < W; ++r)
     for (int p = 0; p < W; ++p)
-      if (r != p) {
+      if (ids[r] != ids[p]) {
         HIP_CHECK(hipSetDevice(ids[r]));
         hipError_t e = hipDeviceEnablePeerAccess(ids[p], 0);
         if (e != hipSuccess && e != hipErrorPeerAccessAlreadyEnabled) HIP_CHECK(e);
@@ -533,6 +563,8 @@ int main(int argc, char** argv) {
   HIP_CHECK(hipDeviceGetAttribute(&clock_khz, hipDeviceAttributeWallClockRate, ids[0]));
   const uint64_t timeout_ticks = static_cast<uint64_t>(timeout_ms) * clock_khz;
 
+  std::map<int, int> created;  // SDMA queues created so far per GPU (--engines)
+  std::vector<SdmaQueue*> fillers;
   for (int r = 0; r < W; ++r) {
     Rank& k = R[r];
     HIP_CHECK(hipSetDevice(ids[r]));
@@ -553,13 +585,26 @@ int main(int argc, char** argv) {
     }
     std::vector<QueueHandle> h(NQ);
     for (int q = 0; q < NQ; ++q) {
-      const uint32_t engine = (k.dev.engines - 1 - q % k.dev.engines + k.dev.engines) % k.dev.engines;
+      const int E = k.dev.engines;
+      int engine = E - 1 - q % E;
+      if (engines_arg) {
+        // The firmware may ignore the requested engine and give a GPU's queues engines 0, 1, 2, ... in creation order
+        // (seen with ROCm 10.3, MES firmware 0x88). Temporary queues use up the engines in between.
+        engine = share[r] * engines_arg + q % engines_arg;
+        for (int& next = created[ids[r]]; next++ % E != engine;) {
+          QueueHandle unused;
+          fillers.push_back(new SdmaQueue(k.dev, (next - 1) % E, unused));
+        }
+      }
+      k.engine_ids += (q ? "," : "") + std::to_string(engine);
       k.q.push_back(new SdmaQueue(k.dev, engine, h[q]));
     }
     HIP_CHECK(hipMalloc(&k.queues, NQ * sizeof(QueueHandle)));
     HIP_CHECK(hipMemcpy(k.queues, h.data(), NQ * sizeof(QueueHandle), hipMemcpyHostToDevice));
     HIP_CHECK(hipDeviceSynchronize());
   }
+
+  for (auto* f : fillers) delete f;
 
   char host[256] = {};
   gethostname(host, sizeof(host));
@@ -569,9 +614,11 @@ int main(int argc, char** argv) {
   printf("# flat SDMA all-gather on %s (ROCm %s), %d ranks, wall clock %.0f MHz\n", host, rocm.c_str(), W,
          clock_khz / 1000.0);
   for (int r = 0; r < W; ++r)
-    printf("#   rank %d: HIP %d, %s, KFD node %d, %d SDMA engines\n", r, ids[r], R[r].dev.bdf.c_str(),
-           R[r].dev.sysfs_node, R[r].dev.engines);
-  printf("# packets: %s\n", fused ? "fused (COPY_LINEAR_WAIT_SIGNAL, signal only)" : "split (COPY_LINEAR + ATOMIC)");
+    printf("#   rank %d: HIP %d, %s, KFD node %d, %d SDMA engines, queues ask for %s\n", r, ids[r],
+           R[r].dev.bdf.c_str(), R[r].dev.sysfs_node, R[r].dev.engines, R[r].engine_ids.c_str());
+  printf("# packets: %s\n", packets == kFused     ? "fused (COPY_LINEAR_WAIT_SIGNAL, signal only)"
+                             : packets == kGrouped ? "grouped (every COPY_LINEAR, then every ATOMIC)"
+                                                   : "split (COPY_LINEAR + ATOMIC per destination)");
   printf("# %d SDMA queues per rank, chunk %s, doorbell re-kick %s, %d calls per sample, median of %d, %d checked calls"
          " per size\n", NQ, chunk_arg ? human(chunk_arg).c_str() : "= shard",
          kick_us ? (std::to_string(kick_us) + " us").c_str() : "off", iters, reps, checks);
@@ -599,7 +646,7 @@ int main(int argc, char** argv) {
       a.nqueues = NQ;
       a.kick_ticks = static_cast<uint64_t>(kick_us) * clock_khz / 1000;
       a.trace = R[r].trace;
-      a.fused = fused;
+      a.packets = packets;
       a.verify = verify;
       a.call = vcall;
       a.bad = R[r].bad;

@@ -37,9 +37,10 @@ minutes.
 | Option | Default | Meaning |
 |---|---|---|
 | `--sizes LIST` | `256K,1M,2M,4M,8M,16M,32M` | shard bytes per rank (`K`/`M`/`G` suffixes); multiples of 256 |
-| `--gpus LIST` | every visible GPU | HIP device ids, e.g. `0-7` or `0,2,4,6` |
-| `--packets MODE` | `split` | `split`: COPY_LINEAR, then ATOMIC; `fused`: one COPY_LINEAR_WAIT_SIGNAL does both |
+| `--gpus LIST` | every visible GPU | HIP device ids, e.g. `0-7` or `0,2,4,6`; repeat ids for several ranks per GPU (needs `--no-rccl`) |
+| `--packets MODE` | `split` | `split`: COPY_LINEAR, then ATOMIC; `fused`: one COPY_LINEAR_WAIT_SIGNAL does both; `grouped`: all of a queue's copies, then all its ATOMICs |
 | `--queues N` | number of ranks | SDMA queues per rank, 1 to the number of ranks; destination d uses queue d mod N |
+| `--engines N` | 0 (off) | put each rank's queues on N SDMA engines of its own, to measure engine sharing |
 | `--chunk BYTES` | the shard | bytes per copy packet; a multiple of 32, at most 128 MiB |
 | `--iters N` | 20 | chained calls per timing sample |
 | `--reps N` | 7 | timing samples; the median is reported |
@@ -77,8 +78,7 @@ comparison, run RCCL with one process per GPU.
 With W ranks and a shard of S bytes, rank r has an input `in[r]` of S bytes and an output `out[r]` of W x S bytes.
 
 1. **Setup.** Each rank creates its SDMA queues with `hsaKmtCreateQueueExt(HSA_QUEUE_SDMA_BY_ENG_ID)`, each with a
-   256 KiB uncached ring. Queues are assigned from the last engine down, because engine 0 also holds ROCr's own queues.
-   Peer access is enabled between all GPUs, so an engine can write to any GPU's memory.
+   256 KiB uncached ring. Peer access is enabled between all GPUs, so an engine can write to any GPU's memory.
 2. **Post.** Each call runs one kernel per rank. For each destination d, it queues a copy from `in[r]` to
    `out[d] + r*S` and an add of 1 to the counter `slot[d][r]` in rank d's memory. Each queue's doorbell rings once per
    call.
@@ -88,7 +88,13 @@ With W ranks and a shard of S bytes, rank r has an input `in[r]` of S bytes and 
 **Packet modes.** `split` uses two packets per shard, 64 bytes in total. `fused` uses one 48-byte
 COPY_LINEAR_WAIT_SIGNAL packet with only its signal part, since the app never needs the engine to wait. With `--chunk`,
 only the last chunk of each shard is fused. Fused packets don't divide the ring evenly, so the end of the ring is padded
-with NOPs.
+with NOPs. `grouped` uses the same packets as `split`, but writes a queue's copies first and its ATOMICs after them. It only
+differs from `split` when a queue serves several destinations.
+
+**Queue placement.** The app asks for a specific engine per queue, but on the 4-GPU system below (MES firmware 0x88) the
+firmware ignored that and gave a GPU's queues engines 0, 1, 2, ... in creation order. `--engines` therefore creates
+temporary queues to steer each real one to its engine. The hardware registers confirmed the placement there; on other
+firmware, check it again (`/sys/kernel/debug/kfd/hqds`, as root).
 
 **Buffer reuse.** Once rank r's kernel has finished, `in[r]` may be rewritten and `out[r]` read. A peer's next call may
 overwrite `out[r]` as soon as that peer has finished this call, so read `out[r]` before any rank starts its next one.
@@ -115,6 +121,36 @@ Every checked word was exact on both systems, with every size, queue count and p
 
 Using 1 or 2 queues per rank was slower at every size. No stalls were seen.
 
+**Several destinations on one queue.** `grouped` was not faster here. Median us of 10 alternating runs:
+
+| Shard per rank | 2 queues: `split` | `fused` | `grouped` | 1 queue: `split` | `fused` | `grouped` |
+|---|---|---|---|---|---|---|
+| 64 KiB | 24.1 | 21.6 | 24.3 | 36.3 | 33.1 | 36.7 |
+| 1 MiB | 32.4 | 30.3 | 34.5 | 46.0 | 42.7 | 49.0 |
+| 8 MiB | 76.2 | 74.0 | 137.3 | 142.0 | 141.3 | 157.5 |
+| 32 MiB | 211.8 | 210.1 | 279.9 | 305.9 | 305.9 | 378.1 |
+
+**Several queues on one engine.** With all of a rank's copies on a single engine, one queue beats four:
+
+| Shard per rank | 1 queue, `split` us | 4 queues, `split` us | 1 queue, `fused` us | 4 queues, `fused` us |
+|---|---|---|---|---|
+| 64 KiB | 36.5 | 52.5 | 33.2 | 40.7 |
+| 1 MiB | 46.0 | 62.5 | 42.7 | 50.3 |
+| 8 MiB | 141.1 | 149.4 | 141.3 | 144.6 |
+| 32 MiB | 305.9 | 324.5 | 306.1 | 331.2 |
+
+**8 ranks with 6 engines each.** This imitates the engine layout of the 8-GPU system by running two ranks per GPU
+(`--gpus 0-3,0-3 --engines 6`), so memory and links are shared differently from real DPX. With 8 queues, two engines
+per rank carry two queues each. `fused`, median us of 10 alternating runs:
+
+| Shard per rank | 8 queues | 6 queues | 4 queues |
+|---|---|---|---|
+| 64 KiB | 28.8 | 26.4 | 26.7 |
+| 1 MiB | 60.3 | 53.5 | 52.9 |
+| 4 MiB | 135.6 | 124.8 | 114.2 |
+| 8 MiB | 232.6 | 206.8 | 182.9 |
+| 32 MiB | 731.0 | 753.5 | 606.8 |
+
 ### 8 GPUs (4 MI450X in DPX / NPS2, 6 SDMA engines each, ROCm 10.2.0)
 
 `split` packets, calls that did not stall:
@@ -125,7 +161,7 @@ Using 1 or 2 queues per rank was slower at every size. No stalls were seen.
 | 8 MiB | 277 | 219 | 307 GB/s |
 | 32 MiB | 1001 | 895 | 300 GB/s |
 
-`fused` has not been tried on this system.
+`fused`, `grouped` and 6 queues have not been tried on this system.
 
 ## Known issue: stalls on the 8-GPU system
 
